@@ -23,19 +23,6 @@
 #   .patch   Applied as a git patch (git diff or git format-patch output).
 #   .bundle  The bundled branch is merged into the new branch as one commit.
 #
-# When a merge into main changes supabase/functions/ or adds a migration, the
-# second job updates the live Supabase project:
-#   Functions   Only the changed ones are deployed. Each keeps its live JWT setting.
-#   Migrations  Only files ADDED by that merge run, once each, and only when the
-#               name starts with a timestamp, such as 20261222093000_add_x.sql.
-#   It needs two repository secrets (Settings > Secrets and variables > Actions):
-#     SUPABASE_ACCESS_TOKEN  from supabase.com/dashboard/account/tokens
-#     SUPABASE_DB_PASSWORD   the database password (only used for migrations)
-#
-# Vercel CI runs the turbo.json tasks tagged "ci" on every push by itself. It has
-# to be switched on once: add the secret VERCEL_TOKEN (vercel.com/account/tokens),
-# then Run workflow with "enable_vercel_ci" ticked.
-#
 # Changes to .github/workflows/ are left out and listed in the pull request,
 # because GitHub does not let a workflow's own token change workflow files.
 
@@ -50,8 +37,6 @@ on:
       - "*.zip"
       - "*.patch"
       - "*.bundle"
-      - "supabase/functions/**"
-      - "supabase/migrations/**"
   workflow_dispatch:
     inputs:
       asset_url:
@@ -75,19 +60,6 @@ on:
         required: false
         default: true
         type: boolean
-      deploy_functions:
-        description: Only deploy these Supabase functions from main now (names separated by spaces, or "all")
-        required: false
-        type: string
-      enable_vercel_ci:
-        description: Only switch on Vercel CI for this repository (one time)
-        required: false
-        default: false
-        type: boolean
-      vercel_team:
-        description: Vercel team slug that should own Vercel CI (leave empty for the token's default team)
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -99,7 +71,6 @@ defaults:
 jobs:
   upload:
     name: Create branch and pull request
-    if: github.event_name == 'push' || (inputs.deploy_functions == '' && !inputs.enable_vercel_ci)
     permissions:
       contents: write
       pull-requests: write
@@ -467,19 +438,6 @@ jobs:
                   if set(sha) != {"0"} and int(git("cat-file", "-s", sha).text) > MAX_FILE:
                       fail(f"{name} is over 100 MB, GitHub's limit for one file")
 
-              functions = sorted({p.split("/")[2] for _, p, _, _ in changes
-                                  if re.match(r"supabase/functions/[^_./][^/]*/", p)})
-              added = [p.rsplit("/", 1)[-1] for kind, p, _, _ in changes
-                       if kind == "A" and re.match(r"supabase/migrations/[^/]+\.sql$", p)]
-              if functions:
-                  notes.append("Merging also deploys these to the live Supabase project: "
-                               + ", ".join(f"`{f}`" for f in functions) + ".")
-              for migration in added:
-                  if re.match(r"\d{12,14}_", migration):
-                      notes.append(f"Merging also runs `{migration}` on the live Supabase database, which has no automatic undo.")
-                  else:
-                      notes.append(f"`{migration}` will not run on Supabase, because its name does not start with a timestamp.")
-
               # An upload committed to main should not stay there once it is applied.
               cleanup = ENV["GITHUB_EVENT_NAME"] == "push" and path.name in tracked()
               if cleanup:
@@ -554,167 +512,3 @@ jobs:
             echo
             cat "$RUNNER_TEMP/pr-body.md"
           } >> "$GITHUB_STEP_SUMMARY"
-
-  supabase:
-    name: Update Supabase
-    if: >-
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      (github.event_name == 'push' || inputs.deploy_functions != '')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      PROJECT_REF: vlhhkrzvygabrcyuhoxd
-    steps:
-      - name: Check out the merged code
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Find what changed
-        id: changes
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
-          REQUESTED: ${{ inputs.deploy_functions }}
-        run: |
-          set -euo pipefail
-          deployable() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_-]*$ && -f "supabase/functions/$1/index.ts" ]]; }
-          names=""
-          migrations="$RUNNER_TEMP/migrations.txt"
-          : > "$migrations"
-
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            while IFS= read -r -d '' file; do
-              name="${file##*/}"
-              if [[ "$name" =~ ^[0-9]{12,14}_[A-Za-z0-9._-]+\.sql$ ]]; then
-                echo "$file" >> "$migrations"
-              else
-                echo "- Not run: \`$name\`, because its name is not a timestamp followed by a simple name." >> "$GITHUB_STEP_SUMMARY"
-              fi
-            done < <(git diff -z --name-only --no-renames --diff-filter=A "$BEFORE_SHA" "$GITHUB_SHA" -- ':(glob)supabase/migrations/*.sql')
-
-            changed=$(git diff --name-only --no-renames "$BEFORE_SHA" "$GITHUB_SHA" -- supabase/functions | cut -d/ -f3 | sort -u)
-            # Shared code (_shared, import maps) can affect every function.
-            if grep -qE '^_|\.' <<< "$changed"; then REQUESTED="all"; else REQUESTED="${changed//$'\n'/ }"; fi
-          fi
-
-          if [[ "$REQUESTED" == "all" ]]; then
-            REQUESTED=$(find supabase/functions -mindepth 1 -maxdepth 1 -type d -printf '%f ')
-          fi
-          read -ra requested <<< "$REQUESTED"
-          for name in "${requested[@]}"; do
-            if deployable "$name"; then
-              names="$names $name"
-            elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-              [[ "$name" == _* ]] || echo "- Not deployed: \`$name\` has no index.ts. If it was deleted, remove it in the Supabase dashboard." >> "$GITHUB_STEP_SUMMARY"
-            elif [[ "$name" != _* ]]; then
-              echo "::error::There is no function called $name in supabase/functions"
-              exit 1
-            fi
-          done
-          echo "functions=${names# }" >> "$GITHUB_OUTPUT"
-          echo "migrations=$(wc -l < "$migrations")" >> "$GITHUB_OUTPUT"
-
-      - name: Run new migrations
-        if: steps.changes.outputs.migrations != '0'
-        env:
-          PGPORT: "5432"
-          PGDATABASE: postgres
-          PGUSER: postgres.vlhhkrzvygabrcyuhoxd
-          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          PGSSLMODE: require
-        run: |
-          set -euo pipefail
-          if [[ -z "$PGPASSWORD" ]]; then
-            echo "::error::Add the repository secret SUPABASE_DB_PASSWORD, then choose Re-run failed jobs."
-            exit 1
-          fi
-          if [[ -z "$SUPABASE_ACCESS_TOKEN" ]]; then
-            echo "::error::Add the repository secret SUPABASE_ACCESS_TOKEN, then choose Re-run failed jobs."
-            exit 1
-          fi
-          # The pooler host differs per project, so ask Supabase for it.
-          PGHOST=$(curl --fail --silent --show-error --max-time 60 \
-            -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
-            "https://api.supabase.com/v1/projects/$PROJECT_REF/config/database/pooler" \
-            | jq -r 'map(select(.database_type != "READ_REPLICA"))[0].db_host // empty')
-          if [[ -z "$PGHOST" ]]; then
-            echo "::error::Supabase did not return a database host for $PROJECT_REF."
-            exit 1
-          fi
-          export PGHOST
-          run_sql() { psql -X -q -v ON_ERROR_STOP=1 "$@"; }
-          run_sql -c "set client_min_messages = warning;
-            create schema if not exists supabase_migrations;
-            create table if not exists supabase_migrations.schema_migrations (version text primary key, statements text[], name text);"
-          while IFS= read -r file; do
-            name=$(basename "$file" .sql)
-            version="${name%%_*}"
-            if [[ -n "$(run_sql -At -c "select 1 from supabase_migrations.schema_migrations where version = '$version'")" ]]; then
-              echo "- Skipped \`$name\`: version $version is already recorded." >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
-            record="insert into supabase_migrations.schema_migrations (version, name) values ('$version', '${name#*_}')"
-            # One transaction, so a failing file changes nothing. A file that
-            # manages its own transaction is run as written.
-            if grep -qiE '^[[:space:]]*(begin|commit)([[:space:]]+(work|transaction))?[[:space:]]*;' "$file"; then
-              run_sql -f "$file" && run_sql -c "$record"
-            else
-              run_sql -1 -f "$file" -c "$record"
-            fi || { echo "::error::$name failed, so later migrations and functions were not deployed. See the lines above."; exit 1; }
-            echo "- Ran migration \`$name\`." >> "$GITHUB_STEP_SUMMARY"
-          done < <(sort "$RUNNER_TEMP/migrations.txt")
-
-      - name: Deploy changed functions
-        if: steps.changes.outputs.functions != ''
-        env:
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          FUNCTIONS: ${{ steps.changes.outputs.functions }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$SUPABASE_ACCESS_TOKEN" ]]; then
-            echo "::error::Add the repository secret SUPABASE_ACCESS_TOKEN, then choose Re-run failed jobs."
-            exit 1
-          fi
-          # Deploying turns JWT checks on by default. Keep them off where the live
-          # function has them off, or public features such as the AI assistant break.
-          live=$(curl --fail --silent --show-error --max-time 60 \
-            -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
-            "https://api.supabase.com/v1/projects/$PROJECT_REF/functions")
-          read -ra functions <<< "$FUNCTIONS"
-          for name in "${functions[@]}"; do
-            flags=()
-            if [[ "$(jq -r --arg n "$name" '.[] | select(.slug == $n) | .verify_jwt' <<< "$live")" == "false" ]]; then
-              flags+=(--no-verify-jwt)
-            fi
-            npx --yes supabase@3.7.0 functions deploy "$name" --remote="$PROJECT_REF" --use-api --yes "${flags[@]}"
-            echo "- Deployed function \`$name\`." >> "$GITHUB_STEP_SUMMARY"
-          done
-
-  vercel-ci:
-    name: Switch on Vercel CI
-    if: github.event_name == 'workflow_dispatch' && inputs.enable_vercel_ci
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Enable Vercel CI
-        env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_TEAM: ${{ inputs.vercel_team }}
-          VERCEL_TELEMETRY_DISABLED: "1"
-        run: |
-          set -euo pipefail
-          if [[ -z "$VERCEL_TOKEN" ]]; then
-            echo "::error::Add the repository secret VERCEL_TOKEN, then run this again."
-            exit 1
-          fi
-          scope=()
-          if [[ -n "$VERCEL_TEAM" ]]; then scope=(--scope "$VERCEL_TEAM"); fi
-          npx --yes vercel@69.7.0 ci enable --remote origin --non-interactive "${scope[@]}"
-          echo "Vercel CI is on. It runs from the next push." >> "$GITHUB_STEP_SUMMARY"
