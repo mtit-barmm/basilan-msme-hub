@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx tsc -b
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      # CI-only placeholder values: they must only satisfy the format check in
+      # src/lib/envCheck.ts. Never put the real project keys here.
+      - name: Placeholder environment
+        run: |
+          KEY=$(python3 -c "import base64,json; b=lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip('='); print(b({'alg':'none'})+'.'+b({'role':'anon'})+'.ci')")
+          printf 'VITE_SUPABASE_URL=https://ci-build-placeholder.supabase.co\nVITE_SUPABASE_PUBLISHABLE_KEY=%s\n' "$KEY" > .env
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          retention-days: 7
+
+  sql:
+    name: SQL suite
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGPORT: '5432'
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm run test:db
+      # ADR-034: the "Load reference data" workflow's script loads the seed over the test database and
+      # verifies it, then repeats the check, so the one-click loader cannot drift from the seed.
+      - name: Reference-data loader runs and is safe to repeat
+        env:
+          PGDATABASE: drrm_test
+        run: bash scripts/load_reference_data.sh && bash scripts/load_reference_data.sh --check-only
+      # scripts/apply_db.sh builds a new database end to end (stub stands in for the Supabase platform here).
+      - name: apply_db.sh builds a new database that passes the SQL suite
+        run: |
+          psql -X -q -d postgres -c "create database apply_db_fresh"
+          psql -X -q -v ON_ERROR_STOP=1 -d apply_db_fresh -f supabase/tests/00_supabase_stub.sql
+          SUPABASE_DB_URL="postgresql://postgres:postgres@localhost:5432/apply_db_fresh" bash scripts/apply_db.sh --operational
+          psql -X -q -v ON_ERROR_STOP=1 -d apply_db_fresh -f supabase/tests/10_rules_and_security.sql
+          SUPABASE_DB_URL="postgresql://postgres:postgres@localhost:5432/apply_db_fresh" bash scripts/apply_db.sh --check-only
