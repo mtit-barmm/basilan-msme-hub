@@ -1,0 +1,13 @@
+{
+  "name": "basilan-msme-hub",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Basilan MSME Hub: a mobile-first, installable prototype with sample data.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20.12" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test"
+  }
+}
